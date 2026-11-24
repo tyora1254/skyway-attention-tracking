@@ -99,10 +99,13 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
   // キャリブレーション（無表情・肯定・否定の撮影。無表情の撮影時に頭向きもキャリブレーションする）
   let currentRawPitch = null;
   let currentRawYaw = null;
-  const calibrator = new Calibrator();
-  const detector = new ExpressionDetector();
+  const calibrator = new Calibrator();        // キャリブレーションの撮影を進める（expression.js）
+  const detector = new ExpressionDetector();  // 毎フレームの表情を判定する（expression.js）
   let expressionCalib = null; // キャリブレーション結果（未実施なら null）
 
+  // キャリブレーションを開始する（ボタン・Cキー・聴衆の入室時に呼ばれる）。
+  // 画面中央に指示を出し、以降は predictWebcam() の中で毎フレーム calibrator.update() が呼ばれて撮影が進む。
+  // キャリブレーション中は表情の判定を止める。
   function startCalibration() {
       if (!isMediaPipeReady) {
           console.warn("MediaPipe の準備ができていないため、キャリブレーションを開始できません。");
@@ -112,6 +115,10 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
       calibOverlay.style.display = "block";
   }
 
+  // キャリブレーションが終わった時に、その結果を反映する。
+  //   result: Calibrator が返した { neutral, upper, head }
+  // 表情の判定に使う基準値・上限値を保存し、無表情撮影時の頭の向きを頭向きキャリブレーションの基準にする。
+  // 判定状態をリセットし、画面中央の指示を消す。
   function applyCalibration(result) {
       expressionCalib = result;
       detector.reset();
@@ -124,6 +131,7 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
       calibOverlay.style.display = "none";
   }
 
+  // ボタンか C キーでキャリブレーションを（やり直し）開始する
   calibrateBtn.addEventListener('click', startCalibration);
   window.addEventListener('keydown', (e) => {
       // 入力欄に文字を打っている時は反応させない

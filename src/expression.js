@@ -29,21 +29,34 @@ export const EXPRESSION_CONFIG = {
   BLINK_DELTA: 0.35,           // eyeBlink が基準値よりこれだけ高い間は否定の判定を止める
 };
 
+// EXPRESSION_CONFIG の短い別名（このファイル内で使う）
 const C = EXPRESSION_CONFIG;
 
+// 表情変数を左右まとめる
+// （キー: スコア計算で使うグループ名、値: そのグループに含まれる MediaPipe の blendshape 名）
 const GROUPS = {
   smile: ["mouthSmileLeft", "mouthSmileRight"],
   browDown: ["browDownLeft", "browDownRight"],
   eyeSquint: ["eyeSquintLeft", "eyeSquintRight"],
 };
+// 瞬きの検出に使う blendshape 名（左右）
 const BLINK_NAMES = ["eyeBlinkLeft", "eyeBlinkRight"];
 
 // ---- 小さな計算用の関数 ----
+
+// 平均値を返す。
+//   values: 数値の配列
+//   戻り値: 平均値（配列が空なら 0）
 function mean(values) {
   if (values.length === 0) return 0;
   return values.reduce((a, b) => a + b, 0) / values.length;
 }
 
+// パーセンタイル値（小さい順に並べた時に p の位置にある値）を返す。
+//   values: 数値の配列
+//   p:      0〜1 の割合（0.5 なら中央値、0.8 なら 80パーセンタイル）
+//   戻り値: その位置の値（配列が空なら 0）
+// 最大値ではなくパーセンタイルを使うのは、一瞬の外れ値に引っ張られないようにするため。
 function percentile(values, p) {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -51,15 +64,21 @@ function percentile(values, p) {
   return sorted[idx];
 }
 
+// 中央値を返す（percentile の p = 0.5 と同じ）。
+// 平均値と違い、瞬きなどの一時的な大きな値の影響を受けにくい。
 function median(values) {
   return percentile(values, 0.5);
 }
 
+// 値を 0〜1 の範囲に収める（0 未満は 0、1 を超えたら 1 にする）。
 function clamp01(x) {
   return Math.max(0, Math.min(1, x));
 }
 
-// MediaPipe の categories 配列を { 名前: 値 } に変換する
+// MediaPipe の categories 配列を { 名前: 値 } に変換する。
+//   categories: results.faceBlendshapes[0].categories（{ categoryName, score } の配列）
+//   戻り値:     例 { mouthSmileLeft: 0.12, browDownLeft: 0.03, ... }
+// 名前で値を取り出しやすくするための変換。
 export function toScoreMap(categories) {
   const scores = {};
   categories.forEach((cat) => { scores[cat.categoryName] = cat.score; });
@@ -68,7 +87,13 @@ export function toScoreMap(categories) {
 
 // ---- 相対値の計算 ----
 
-// 1つの blendshape の相対値。上限が無い・幅が狭すぎる場合は null（使わない）
+// 1つの blendshape の相対値を求める。
+//   scores: 現在のフレームの { 名前: 値 }
+//   calib:  キャリブレーション結果（neutral = 基準値、upper = 上限値）
+//   name:   blendshape 名
+//   戻り値: (現在値 - 基準値) / (上限値 - 基準値) を 0〜1 に収めた値。
+//           無表情なら 0、キャリブレーションで作った表情（の8割）なら 1 になる。
+//           上限値が無い、または上限と基準の差が MIN_RANGE 未満の場合は null（この blendshape は使わない）。
 function relativeValue(scores, calib, name) {
   const n = calib.neutral[name];
   const u = calib.upper[name];
@@ -78,13 +103,20 @@ function relativeValue(scores, calib, name) {
   return clamp01(((scores[name] || 0) - n) / range);
 }
 
-// 左右ペアなどのグループの相対値（使える blendshape の平均）。使えるものが無ければ null
+// 左右ペアなどのグループの相対値を求める。
+//   names:  グループに含まれる blendshape 名の配列（GROUPS の値）
+//   戻り値: 使える blendshape の相対値の平均。1つも使えなければ null。
+// 例えば左の笑顔だけがうまく取れた人は、左だけで判定される。
 function groupValue(scores, calib, names) {
   const values = names.map((name) => relativeValue(scores, calib, name)).filter((v) => v !== null);
   return values.length > 0 ? mean(values) : null;
 }
 
-// グループの中に使える blendshape が1つでもあるか
+// グループの中に、判定に使える blendshape が1つでもあるかを調べる。
+//   calib:  キャリブレーション結果（撮影途中の結果でもよい）
+//   names:  blendshape 名の配列
+//   戻り値: 上限と基準の差が MIN_RANGE 以上のものが1つでもあれば true。
+// キャリブレーションで表情がうまく取れたかの判定（撮り直すかどうか）に使う。
 function isGroupUsable(calib, names) {
   return names.some((name) => {
     const n = calib.neutral[name];
@@ -93,10 +125,18 @@ function isGroupUsable(calib, names) {
   });
 }
 
-// 肯定・否定スコアと、判定を止める条件（瞬き）を計算する
+// 現在のフレームから、肯定・否定スコアと、判定を止める条件（瞬き）を計算する。
+//   scores: 現在のフレームの { 名前: 値 }
+//   calib:  キャリブレーション結果
+//   戻り値: {
+//     posScore: 肯定スコア 0〜1（笑顔の相対値）
+//     negScore: 否定スコア 0〜1（眉を寄せる・目を細めるの相対値を NEG_WEIGHTS で重み付けした平均）
+//     blinking: 瞬き中なら true（eyeBlink が基準値より BLINK_DELTA 以上高い）
+//   }
 export function computeRelativeScores(scores, calib) {
   const posScore = groupValue(scores, calib, GROUPS.smile) ?? 0;
 
+  // 使えるグループだけで重み付き平均をとる（使えないグループの重みは除いて割り直す）
   let negSum = 0;
   let weightSum = 0;
   for (const [group, weight] of Object.entries(C.NEG_WEIGHTS)) {
@@ -108,6 +148,7 @@ export function computeRelativeScores(scores, calib) {
   }
   const negScore = weightSum > 0 ? negSum / weightSum : 0;
 
+  // 瞬きの判定（無表情時の eyeBlink との差で見るので、目が細い人でも誤判定しにくい）
   const blink = mean(BLINK_NAMES.map((n) => scores[n] || 0));
   const neutralBlink = mean(BLINK_NAMES.map((n) => calib.neutral[n] || 0));
   const blinking = blink - neutralBlink > C.BLINK_DELTA;
@@ -117,6 +158,12 @@ export function computeRelativeScores(scores, calib) {
 
 // ---- キャリブレーション ----
 
+// キャリブレーションの各ステップの設定。上から順に実行する。
+//   key:         ステップの種類（"neutral" は基準値、それ以外は上限値を求める）
+//   instruction: 画面に表示する指示
+//   names:       このステップで上限値を求める blendshape 名
+//   required:    この中に使えるものが1つも無ければ撮り直す blendshape 名
+//   retryNotice: 撮り直す時に表示するメッセージ
 const STEPS = [
   {
     key: "neutral",
@@ -138,32 +185,49 @@ const STEPS = [
   },
 ];
 
+// キャリブレーション（STEPS の撮影）を進めるクラス。
+// 毎フレーム update() を呼ぶと、カウントダウン → 撮影 → 次のステップ と進み、
+// 全ステップが終わると結果 { neutral, upper, head } を返す。
+//   neutral: 無表情時の各 blendshape の中央値（基準値）
+//   upper:   作った表情から求めた上限値（positive / negative ステップの blendshape のみ）
+//   head:    無表情撮影中の頭の向き { pitch, yaw } の中央値（頭向きキャリブレーションに使う）
 export class Calibrator {
+  // active: キャリブレーション中なら true
   constructor() {
     this.active = false;
   }
 
+  // キャリブレーションを最初のステップから開始する（途中で呼ぶと最初からやり直し）。
+  //   now: 現在時刻（performance.now() の値、ミリ秒）
   start(now) {
     this.active = true;
-    this.stepIndex = 0;
-    this.retries = 0;
+    this.stepIndex = 0;  // 今何番目のステップか
+    this.retries = 0;    // 今のステップで撮り直した回数
     this.result = { neutral: {}, upper: {}, head: null };
     this._enterCountdown(now, null);
   }
 
+  // キャリブレーションを途中でやめる（結果は返さない）。
   cancel() {
     this.active = false;
   }
 
+  // カウントダウン状態に入る（各ステップの開始時と撮り直し時に呼ぶ内部用の関数）。
+  //   now:    現在時刻（ミリ秒）
+  //   notice: カウントダウン中に指示の上に表示する注意書き（撮り直しの理由など）。無ければ null
   _enterCountdown(now, notice) {
-    this.phase = "countdown";
-    this.phaseStart = now;
-    this.frames = [];
+    this.phase = "countdown"; // "countdown"（カウントダウン中）または "capture"（撮影中）
+    this.phaseStart = now;    // 今の状態に入った時刻
+    this.frames = [];         // 撮影したフレームをためる配列
     this.notice = notice;
   }
 
-  // frame: { scores, pitch, yaw }（顔が検出できなかったフレームは null）
-  // 戻り値: { message, done }（done はキャリブレーション完了時のみ結果が入る）
+  // 1フレーム分キャリブレーションを進める。カメラの新しいフレームごとに呼ぶ。
+  //   frame: { scores, pitch, yaw }（顔が検出できなかったフレームは null）
+  //   now:   現在時刻（ミリ秒）
+  //   戻り値: { message, done }
+  //     message: 画面に表示する指示・カウントダウン（空文字なら表示を変えない）
+  //     done:    キャリブレーションが全部終わった時だけ結果が入る。それ以外は null
   update(frame, now) {
     if (!this.active) return { message: "", done: null };
 
@@ -171,6 +235,7 @@ export class Calibrator {
     const header = `キャリブレーション ${this.stepIndex + 1}/${STEPS.length}`;
     const elapsed = now - this.phaseStart;
 
+    // カウントダウン中: 残り秒数を表示し、時間が来たら撮影に移る
     if (this.phase === "countdown") {
       if (elapsed >= C.COUNTDOWN_MS) {
         this.phase = "capture";
@@ -182,7 +247,7 @@ export class Calibrator {
       }
     }
 
-    // 撮影中
+    // 撮影中: フレームをためる（無表情ステップでは瞬き中のフレームを除く）
     if (frame) {
       const blink = mean(BLINK_NAMES.map((n) => frame.scores[n] || 0));
       const skip = step.key === "neutral" && blink > C.NEUTRAL_BLINK_EXCLUDE;
@@ -193,9 +258,20 @@ export class Calibrator {
       return { message: `${header}\n${step.instruction}\n撮影中…`, done: null };
     }
 
+    // 撮影時間が終わったら、このステップの値を計算する
     return this._finishStep(step, now, header);
   }
 
+  // 撮影が終わったステップの値を計算し、次のステップに進むか撮り直すかを決める（内部用の関数）。
+  //   step:   今のステップの設定（STEPS の要素）
+  //   now:    現在時刻（ミリ秒）
+  //   header: 画面に表示する「キャリブレーション n/3」の文字列
+  //   戻り値: update() と同じ { message, done }
+  // 処理内容:
+  //   - フレームが少なすぎる（顔が検出できなかった）→ 同じステップを撮り直す
+  //   - neutral ステップ → 各 blendshape と頭の向きの中央値を基準値として保存
+  //   - positive / negative ステップ → 上限値を「基準値 + (撮影値の80パーセンタイル - 基準値) × 0.8」として保存。
+  //     表情がうまく取れなかったら MAX_RETRIES 回まで撮り直す（それでもだめなら警告を出して先に進む）
   _finishStep(step, now, header) {
     if (this.frames.length < C.MIN_FRAMES) {
       this._enterCountdown(now, "顔が検出できませんでした。カメラに顔を向けてください");
@@ -232,7 +308,7 @@ export class Calibrator {
       }
     }
 
-    // 次のステップへ
+    // 次のステップへ（最後のステップなら終了して結果を返す）
     this.stepIndex++;
     this.retries = 0;
     if (this.stepIndex >= STEPS.length) {
@@ -246,22 +322,33 @@ export class Calibrator {
 
 // ---- 判定（一瞬の表情を拾わない） ----
 
-// スコアが一定時間閾値を超え続けたら ON、一定時間下回り続けたら OFF にする
+// 1種類の表情（肯定 or 否定）が「出ている／出ていない」を時間条件付きで判定するクラス。
+// スコアが ON_THRESHOLD を ONSET_MS 続けて超えたら ON、
+// OFF_THRESHOLD を RELEASE_MS 続けて下回ったら OFF にする。
+// ON と OFF の閾値を変えている（ヒステリシス）ので、閾値付近で ON/OFF がちらつかない。
 class TimedGate {
   constructor() {
     this.reset();
   }
 
+  // 状態を初期化する（表情は出ていない状態に戻す）。
+  //   active: 表情が出ていると判定しているなら true
+  //   since:  閾値を超えた（または下回った）状態が始まった時刻。続いていなければ null
   reset() {
     this.active = false;
     this.since = null;
   }
 
-  // frozen が true の間（瞬き中）は状態を変えない
+  // 1フレーム分判定を進める。
+  //   score:  このフレームのスコア（0〜1）
+  //   now:    現在時刻（ミリ秒）
+  //   frozen: true の間（瞬き中）は判定を止め、直前の状態のままにする
+  //   戻り値: 表情が出ていると判定しているなら true
   update(score, now, frozen) {
     if (frozen) return this.active;
 
     if (!this.active) {
+      // OFF → ON: 閾値を超えた状態が ONSET_MS 続いたら ON にする（途中で下回ったら数え直し）
       if (score >= C.ON_THRESHOLD) {
         if (this.since === null) this.since = now;
         if (now - this.since >= C.ONSET_MS) {
@@ -272,6 +359,7 @@ class TimedGate {
         this.since = null;
       }
     } else {
+      // ON → OFF: 閾値を下回った状態が RELEASE_MS 続いたら OFF にする（途中で上回ったら数え直し）
       if (score <= C.OFF_THRESHOLD) {
         if (this.since === null) this.since = now;
         if (now - this.since >= C.RELEASE_MS) {
@@ -286,21 +374,35 @@ class TimedGate {
   }
 }
 
+// キャリブレーション結果を使って、毎フレームの表情（肯定／否定／なし）を判定するクラス。
+// 肯定と否定それぞれに TimedGate を持ち、両方出ている場合はスコアの大きい方を採用する。
 export class ExpressionDetector {
   constructor() {
-    this.posGate = new TimedGate();
-    this.negGate = new TimedGate();
+    this.posGate = new TimedGate(); // 肯定（笑顔）の判定
+    this.negGate = new TimedGate(); // 否定（眉を寄せる）の判定
   }
 
+  // 判定状態を初期化する（キャリブレーションをやり直した時に呼ぶ）。
   reset() {
     this.posGate.reset();
     this.negGate.reset();
   }
 
-  // 戻り値の state は "positive" / "negative" / "none"、intensity は 0〜1
+  // 1フレーム分の表情を判定する。カメラの新しいフレームごとに呼ぶ。
+  //   scores: 現在のフレームの { 名前: 値 }
+  //   calib:  キャリブレーション結果
+  //   now:    現在時刻（ミリ秒）
+  //   戻り値: {
+  //     state:     "positive" / "negative" / "none"（カーソルの色を決める）
+  //     intensity: 0〜1（採用した表情のスコア。カーソルの色の濃さに使う）
+  //     posScore, negScore:   肯定・否定スコア（ゲージ表示用）
+  //     posActive, negActive: それぞれの表情が出ていると判定されているか
+  //     blinking:  瞬き中か
+  //   }
   update(scores, calib, now) {
     const { posScore, negScore, blinking } = computeRelativeScores(scores, calib);
 
+    // 肯定は常に判定、否定は瞬き中だけ判定を止める
     const posActive = this.posGate.update(posScore, now, false);
     const negActive = this.negGate.update(negScore, now, blinking);
 
