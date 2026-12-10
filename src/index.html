@@ -45,6 +45,25 @@
       pointer-events: none; /* マウスクリック等を貫通させる */
     }
 
+    /* キャリブレーションの指示を画面中央に表示するオーバーレイ */
+    #calib-overlay {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 20;
+      display: none;
+      padding: 24px 32px;
+      border-radius: 12px;
+      background: rgba(0, 0, 0, 0.75);
+      color: #fff;
+      font-size: 24px;
+      line-height: 1.6;
+      text-align: center;
+      white-space: pre-line;
+      pointer-events: none;
+    }
+
     /* ボタン類などを映像の上にフロートさせるためのスタイル（必要に応じて） */
     #ui-container {
       position: absolute;
@@ -60,6 +79,7 @@
     <div id="video-container">
       <video id="local-video" playsinline autoplay muted></video>
       <canvas id="overlay-canvas"></canvas>
+      <div id="calib-overlay"></div>
       
       <!-- UI部品を映像の上に重ねる場合はコンテナの中に入れます -->
       <div id="ui-container">
@@ -94,8 +114,10 @@
             <div id="negText" class="score-text">0.00</div>
           </div>
 
+          <div id="exprState" style="margin-top: 5px; font-size: 13px;">状態: 未キャリブレーション</div>
+
           <button id="calibrateBtn" style="margin-top: 10px; width: 100%; cursor: pointer;">
-            画面中央を見てキャリブレート(C)
+            表情・頭向きキャリブレーション(C)
           </button>
         </div>
       </div>

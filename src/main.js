@@ -1,5 +1,6 @@
 import { SkyWayContext, SkyWayRoom, SkyWayStreamFactory } from "@skyway-sdk/room";
 import { FaceLandmarker, FilesetResolver } from "@mediapipe/tasks-vision";
+import { Calibrator, ExpressionDetector, toScoreMap } from "./expression.js";
 
 const appId = "2f9fa80a-0064-4c68-b695-654120487301";
 const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
@@ -31,6 +32,8 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
   const negBar = document.getElementById("negBar");
   const negText = document.getElementById("negText");
   const calibrateBtn = document.getElementById("calibrateBtn");
+  const exprStateText = document.getElementById("exprState");
+  const calibOverlay = document.getElementById("calib-overlay");
 
   // MediaPipe用の変数
   let faceLandmarker;
@@ -93,19 +96,40 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
       return { pitch: x * (180 / Math.PI), yaw: y * (180 / Math.PI), roll: z * (180 / Math.PI) };
   }
 
-  // キャリブレーション実行関数
+  // キャリブレーション（無表情・肯定・否定の撮影。無表情の撮影時に頭向きもキャリブレーションする）
   let currentRawPitch = null;
   let currentRawYaw = null;
-  function doCalibrate() {
-      if(currentRawPitch !== null && currentRawYaw !== null) {
-          calibratedPitch = currentRawPitch;
-          calibratedYaw = currentRawYaw;
-          console.log(`Calibrated! Pitch: ${calibratedPitch.toFixed(1)}, Yaw: ${calibratedYaw.toFixed(1)}`);
+  const calibrator = new Calibrator();
+  const detector = new ExpressionDetector();
+  let expressionCalib = null; // キャリブレーション結果（未実施なら null）
+
+  function startCalibration() {
+      if (!isMediaPipeReady) {
+          console.warn("MediaPipe の準備ができていないため、キャリブレーションを開始できません。");
+          return;
       }
+      calibrator.start(performance.now());
+      calibOverlay.style.display = "block";
   }
 
-  calibrateBtn.addEventListener('click', doCalibrate);
-  window.addEventListener('keydown', (e) => { if (e.key === 'c' || e.key === 'C') doCalibrate(); });
+  function applyCalibration(result) {
+      expressionCalib = result;
+      detector.reset();
+      if (result.head) {
+          calibratedPitch = result.head.pitch;
+          calibratedYaw = result.head.yaw;
+          console.log(`Calibrated! Pitch: ${calibratedPitch.toFixed(1)}, Yaw: ${calibratedYaw.toFixed(1)}`);
+      }
+      console.log("Expression calibration:", result);
+      calibOverlay.style.display = "none";
+  }
+
+  calibrateBtn.addEventListener('click', startCalibration);
+  window.addEventListener('keydown', (e) => {
+      // 入力欄に文字を打っている時は反応させない
+      if (e.target instanceof HTMLInputElement) return;
+      if (e.key === 'c' || e.key === 'C') startCalibration();
+  });
 
   // メインの推論ループ関数
   async function predictWebcam() {
@@ -119,54 +143,71 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
           lastVideoTime = hiddenVideo.currentTime;
           const results = faceLandmarker.detectForVideo(hiddenVideo, startTimeMs);
 
+          const now = performance.now();
           let r = 255, g = 255, b = 255;
           let fillAlpha = 0;
 
+          // --- 頭部方向の取得（キャリブレーションでも使うので先に計算） ---
+          const hasHead = results.facialTransformationMatrixes && results.facialTransformationMatrixes.length > 0;
+          if (hasHead) {
+              const angles = getEulerAngles(results.facialTransformationMatrixes[0].data);
+              currentRawPitch = angles.pitch;
+              currentRawYaw = -angles.yaw;
+          }
+
           // --- 表情分析 (Blendshapes) ---
+          let scores = null;
           if (results.faceBlendshapes && results.faceBlendshapes.length > 0) {
-              const categories = results.faceBlendshapes[0].categories;
-              const scores = {};
-              categories.forEach(cat => scores[cat.categoryName] = cat.score);
+              scores = toScoreMap(results.faceBlendshapes[0].categories);
+          }
 
-              // 肯定スコア計算 (笑顔)
-              const positiveScore = ((scores['mouthSmileLeft'] || 0) + (scores['mouthSmileRight'] || 0)) / 2.0;
+          if (calibrator.active) {
+              // キャリブレーション中: 撮影を進め、指示を表示する（判定は止める）
+              const frame = scores
+                  ? { scores, pitch: hasHead ? currentRawPitch : null, yaw: hasHead ? currentRawYaw : null }
+                  : null;
+              const out = calibrator.update(frame, now);
+              if (out.done) {
+                  applyCalibration(out.done);
+              } else if (out.message) {
+                  calibOverlay.innerText = out.message;
+              }
+              if (exprStateText) exprStateText.innerText = "状態: キャリブレーション中";
+          } else if (scores && expressionCalib) {
+              // neutral / posed の値を使った相対値で判定
+              const ex = detector.update(scores, expressionCalib, now);
 
-              // 否定スコア計算 (しかめっ面・目を細める)
-              const browDown = ((scores['browDownLeft'] || 0) + (scores['browDownRight'] || 0)) / 2.0;
-              const squint = ((scores['eyeSquintLeft'] || 0) + (scores['eyeSquintRight'] || 0)) / 2.0;
-              const negativeScore = (browDown + squint) / 2.0;
-
-              // UIのゲージ更新
+              // UIのゲージ更新（相対値 0〜1）
               if (posBar && posText) {
-                  posBar.style.width = `${positiveScore * 100}%`;
-                  posText.innerText = positiveScore.toFixed(2);
+                  posBar.style.width = `${ex.posScore * 100}%`;
+                  posText.innerText = ex.posScore.toFixed(2);
               }
               if (negBar && negText) {
-                  negBar.style.width = `${negativeScore * 100}%`;
-                  negText.innerText = negativeScore.toFixed(2);
+                  negBar.style.width = `${ex.negScore * 100}%`;
+                  negText.innerText = ex.negScore.toFixed(2);
+              }
+              if (exprStateText) {
+                  const label = { positive: "肯定", negative: "否定", none: "なし" }[ex.state];
+                  exprStateText.innerText = `状態: ${label}${ex.blinking ? "（瞬き中）" : ""}`;
               }
 
-              // 閾値による色の変更
-              if (positiveScore > 0.1 && positiveScore > negativeScore) {
+              // 判定結果による色の変更（濃さは相対値に応じる）
+              if (ex.state === "positive") {
                   r = 255; g = 50; b = 50;
-                  fillAlpha = Math.min(1.0, positiveScore / 0.7) * 0.9; //0.7を最大として少し透明度下げる
-              } else if (negativeScore > positiveScore && negativeScore > 0.05) {
+                  fillAlpha = ex.intensity * 0.9;
+              } else if (ex.state === "negative") {
                   r = 50; g = 150; b = 255;
-                  fillAlpha = Math.min(1.0, negativeScore / 0.4) * 0.9; //0.4を最大として少し透明度下げる
+                  fillAlpha = ex.intensity * 0.9;
               }
+          } else if (exprStateText && !expressionCalib) {
+              exprStateText.innerText = "状態: 未キャリブレーション";
           }
 
           currentCursorColor = `rgba(${r}, ${g}, ${b}, ${fillAlpha})`;
           currentStrokeColor = `rgba(${r}, ${g}, ${b}, 0.8)`; // 枠線は常に少し表示しておく
 
-          // --- 頭部方向の計算と座標更新 ---
-          if (results.facialTransformationMatrixes && results.facialTransformationMatrixes.length > 0) {
-              const matrix = results.facialTransformationMatrixes[0].data;
-              const angles = getEulerAngles(matrix);
-              
-              currentRawPitch = angles.pitch;
-              currentRawYaw = -angles.yaw;
-
+          // --- 頭部方向による座標更新 ---
+          if (hasHead) {
               if (calibratedPitch !== null && calibratedYaw !== null) {
                   let deltaYaw = currentRawYaw - calibratedYaw;
                   let deltaPitch = currentRawPitch - calibratedPitch;
@@ -262,8 +303,18 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
       metadata: role
     });
 
+    // タブを閉じる・リロードするときに自分から退室する（応急処置）
+    // 他の参加者の画面で退室がすぐ伝わり、カーソルが消えるようにする
+    // ※ ブラウザが終了を待たない場合は届かないことがある
+    window.addEventListener("pagehide", () => {
+      me.leave().catch(() => {});
+    });
+
     //入室成功後にUIコンテナを非表示にする
     uiContainer.style.display = "none";
+
+    // 聴衆は入室後にキャリブレーションを自動で開始する（Cキーでやり直し可能）
+    if (role === "audience") startCalibration();
 
     //ID表示と metadata に役割(role)を持たせて入室
     myId.textContent = `${me.id} (${role === "presenter" ? "Presenter" : "Audience"})`;
@@ -350,6 +401,12 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
       buttonArea.replaceChildren();
       remoteMediaArea.replaceChildren();
     };
+
+    // 退室したメンバーのカーソルを消して描き直す
+    room.onMemberLeft.add((e) => {
+      delete remoteCursors[e.member.id];
+      drawAllCursors();
+    });
 
     room.onStreamUnpublished.add((e) => {
       document.getElementById(`subscribe-button-${e.publication.id}`)?.remove();
