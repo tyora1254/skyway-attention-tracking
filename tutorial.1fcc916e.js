@@ -716,7 +716,6 @@ function hmrAccept(bundle /*: ParcelRequire */ , id /*: string */ ) {
 },{}],"fILKw":[function(require,module,exports,__globalThis) {
 var _room = require("@skyway-sdk/room");
 var _tasksVision = require("@mediapipe/tasks-vision");
-var _expressionJs = require("./expression.js");
 const appId = "2f9fa80a-0064-4c68-b695-654120487301";
 const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
 // main.js 内に、カメラから映像を取得して、video タグにセットするコードを追加します。
@@ -743,8 +742,6 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
     const negBar = document.getElementById("negBar");
     const negText = document.getElementById("negText");
     const calibrateBtn = document.getElementById("calibrateBtn");
-    const exprStateText = document.getElementById("exprState");
-    const calibOverlay = document.getElementById("calib-overlay");
     // MediaPipe用の変数
     let faceLandmarker;
     let lastVideoTime = -1;
@@ -803,36 +800,19 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
             roll: z * (180 / Math.PI)
         };
     }
-    // キャリブレーション（無表情・肯定・否定の撮影。無表情の撮影時に頭向きもキャリブレーションする）
+    // キャリブレーション実行関数
     let currentRawPitch = null;
     let currentRawYaw = null;
-    const calibrator = new (0, _expressionJs.Calibrator)();
-    const detector = new (0, _expressionJs.ExpressionDetector)();
-    let expressionCalib = null; // キャリブレーション結果（未実施なら null）
-    function startCalibration() {
-        if (!isMediaPipeReady) {
-            console.warn("MediaPipe \u306E\u6E96\u5099\u304C\u3067\u304D\u3066\u3044\u306A\u3044\u305F\u3081\u3001\u30AD\u30E3\u30EA\u30D6\u30EC\u30FC\u30B7\u30E7\u30F3\u3092\u958B\u59CB\u3067\u304D\u307E\u305B\u3093\u3002");
-            return;
-        }
-        calibrator.start(performance.now());
-        calibOverlay.style.display = "block";
-    }
-    function applyCalibration(result) {
-        expressionCalib = result;
-        detector.reset();
-        if (result.head) {
-            calibratedPitch = result.head.pitch;
-            calibratedYaw = result.head.yaw;
+    function doCalibrate() {
+        if (currentRawPitch !== null && currentRawYaw !== null) {
+            calibratedPitch = currentRawPitch;
+            calibratedYaw = currentRawYaw;
             console.log(`Calibrated! Pitch: ${calibratedPitch.toFixed(1)}, Yaw: ${calibratedYaw.toFixed(1)}`);
         }
-        console.log("Expression calibration:", result);
-        calibOverlay.style.display = "none";
     }
-    calibrateBtn.addEventListener('click', startCalibration);
+    calibrateBtn.addEventListener('click', doCalibrate);
     window.addEventListener('keydown', (e)=>{
-        // 入力欄に文字を打っている時は反応させない
-        if (e.target instanceof HTMLInputElement) return;
-        if (e.key === 'c' || e.key === 'C') startCalibration();
+        if (e.key === 'c' || e.key === 'C') doCalibrate();
     });
     // メインの推論ループ関数
     async function predictWebcam() {
@@ -844,67 +824,49 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
         if (lastVideoTime !== hiddenVideo.currentTime) {
             lastVideoTime = hiddenVideo.currentTime;
             const results = faceLandmarker.detectForVideo(hiddenVideo, startTimeMs);
-            const now = performance.now();
             let r = 255, g = 255, b = 255;
             let fillAlpha = 0;
-            // --- 頭部方向の取得（キャリブレーションでも使うので先に計算） ---
-            const hasHead = results.facialTransformationMatrixes && results.facialTransformationMatrixes.length > 0;
-            if (hasHead) {
-                const angles = getEulerAngles(results.facialTransformationMatrixes[0].data);
-                currentRawPitch = angles.pitch;
-                currentRawYaw = -angles.yaw;
-            }
             // --- 表情分析 (Blendshapes) ---
-            let scores = null;
-            if (results.faceBlendshapes && results.faceBlendshapes.length > 0) scores = (0, _expressionJs.toScoreMap)(results.faceBlendshapes[0].categories);
-            if (calibrator.active) {
-                // キャリブレーション中: 撮影を進め、指示を表示する（判定は止める）
-                const frame = scores ? {
-                    scores,
-                    pitch: hasHead ? currentRawPitch : null,
-                    yaw: hasHead ? currentRawYaw : null
-                } : null;
-                const out = calibrator.update(frame, now);
-                if (out.done) applyCalibration(out.done);
-                else if (out.message) calibOverlay.innerText = out.message;
-                if (exprStateText) exprStateText.innerText = "\u72B6\u614B: \u30AD\u30E3\u30EA\u30D6\u30EC\u30FC\u30B7\u30E7\u30F3\u4E2D";
-            } else if (scores && expressionCalib) {
-                // neutral / posed の値を使った相対値で判定
-                const ex = detector.update(scores, expressionCalib, now);
-                // UIのゲージ更新（相対値 0〜1）
+            if (results.faceBlendshapes && results.faceBlendshapes.length > 0) {
+                const categories = results.faceBlendshapes[0].categories;
+                const scores = {};
+                categories.forEach((cat)=>scores[cat.categoryName] = cat.score);
+                // 肯定スコア計算 (笑顔)
+                const positiveScore = ((scores['mouthSmileLeft'] || 0) + (scores['mouthSmileRight'] || 0)) / 2.0;
+                // 否定スコア計算 (しかめっ面・目を細める)
+                const browDown = ((scores['browDownLeft'] || 0) + (scores['browDownRight'] || 0)) / 2.0;
+                const squint = ((scores['eyeSquintLeft'] || 0) + (scores['eyeSquintRight'] || 0)) / 2.0;
+                const negativeScore = (browDown + squint) / 2.0;
+                // UIのゲージ更新
                 if (posBar && posText) {
-                    posBar.style.width = `${ex.posScore * 100}%`;
-                    posText.innerText = ex.posScore.toFixed(2);
+                    posBar.style.width = `${positiveScore * 100}%`;
+                    posText.innerText = positiveScore.toFixed(2);
                 }
                 if (negBar && negText) {
-                    negBar.style.width = `${ex.negScore * 100}%`;
-                    negText.innerText = ex.negScore.toFixed(2);
+                    negBar.style.width = `${negativeScore * 100}%`;
+                    negText.innerText = negativeScore.toFixed(2);
                 }
-                if (exprStateText) {
-                    const label = {
-                        positive: "\u80AF\u5B9A",
-                        negative: "\u5426\u5B9A",
-                        none: "\u306A\u3057"
-                    }[ex.state];
-                    exprStateText.innerText = `\u{72B6}\u{614B}: ${label}${ex.blinking ? "\uFF08\u77AC\u304D\u4E2D\uFF09" : ""}`;
-                }
-                // 判定結果による色の変更（濃さは相対値に応じる）
-                if (ex.state === "positive") {
+                // 閾値による色の変更
+                if (positiveScore > 0.1 && positiveScore > negativeScore) {
                     r = 255;
                     g = 50;
                     b = 50;
-                    fillAlpha = ex.intensity * 0.9;
-                } else if (ex.state === "negative") {
+                    fillAlpha = Math.min(1.0, positiveScore / 0.7) * 0.9; //0.7を最大として少し透明度下げる
+                } else if (negativeScore > positiveScore && negativeScore > 0.05) {
                     r = 50;
                     g = 150;
                     b = 255;
-                    fillAlpha = ex.intensity * 0.9;
+                    fillAlpha = Math.min(1.0, negativeScore / 0.4) * 0.9; //0.4を最大として少し透明度下げる
                 }
-            } else if (exprStateText && !expressionCalib) exprStateText.innerText = "\u72B6\u614B: \u672A\u30AD\u30E3\u30EA\u30D6\u30EC\u30FC\u30B7\u30E7\u30F3";
+            }
             currentCursorColor = `rgba(${r}, ${g}, ${b}, ${fillAlpha})`;
             currentStrokeColor = `rgba(${r}, ${g}, ${b}, 0.8)`; // 枠線は常に少し表示しておく
-            // --- 頭部方向による座標更新 ---
-            if (hasHead) {
+            // --- 頭部方向の計算と座標更新 ---
+            if (results.facialTransformationMatrixes && results.facialTransformationMatrixes.length > 0) {
+                const matrix = results.facialTransformationMatrixes[0].data;
+                const angles = getEulerAngles(matrix);
+                currentRawPitch = angles.pitch;
+                currentRawYaw = -angles.yaw;
                 if (calibratedPitch !== null && calibratedYaw !== null) {
                     let deltaYaw = currentRawYaw - calibratedYaw;
                     let deltaPitch = currentRawPitch - calibratedPitch;
@@ -985,8 +947,6 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
         });
         //入室成功後にUIコンテナを非表示にする
         uiContainer.style.display = "none";
-        // 聴衆は入室後にキャリブレーションを自動で開始する（Cキーでやり直し可能）
-        if (role === "audience") startCalibration();
         //ID表示と metadata に役割(role)を持たせて入室
         myId.textContent = `${me.id} (${role === "presenter" ? "Presenter" : "Audience"})`;
         //音声と映像をpublish
@@ -1111,7 +1071,7 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
     }
 })(); // 1
 
-},{"@skyway-sdk/room":"fuRUu","@mediapipe/tasks-vision":"bu3NE","./expression.js":"lbFxw"}],"fuRUu":[function(require,module,exports,__globalThis) {
+},{"@skyway-sdk/room":"fuRUu","@mediapipe/tasks-vision":"bu3NE"}],"fuRUu":[function(require,module,exports,__globalThis) {
 var parcelHelpers = require("@parcel/transformer-js/src/esmodule-helpers.js");
 parcelHelpers.defineInteropFlag(exports);
 parcelHelpers.export(exports, "AnalyticsSession", ()=>AnalyticsSession) /*! Bundled license information:
@@ -74213,335 +74173,6 @@ Kc.prototype.detectForVideo = Kc.prototype.H, Kc.prototype.detect = Kc.prototype
 }, Kc.createFromOptions = function(t, e) {
     return Zu(Kc, t, e);
 }, Kc.POSE_CONNECTIONS = Tc, r("module$exports$google3$third_party$mediapipe$tasks$web$vision$pose_landmarker$pose_landmarker.PoseLandmarker.POSE_CONNECTIONS", Kc.POSE_CONNECTIONS);
-
-},{"@parcel/transformer-js/src/esmodule-helpers.js":"jnFvT"}],"lbFxw":[function(require,module,exports,__globalThis) {
-// 表情の相対化（キャリブレーション）と判定を行うモジュール
-//
-// 流れ:
-//   1. Calibrator で「無表情(neutral)」「肯定(positive)」「否定(negative)」を撮影し、
-//      blendshape ごとの基準値(neutral)と上限値(upper)を求める
-//   2. ExpressionDetector で、現在の値を基準値・上限値に対する相対値(0〜1)に変換し、
-//      一瞬の表情(瞬きなど)を拾わないように時間条件付きで判定する
-// ---- 調整用の定数（実験しながらここを変える） ----
-var parcelHelpers = require("@parcel/transformer-js/src/esmodule-helpers.js");
-parcelHelpers.defineInteropFlag(exports);
-parcelHelpers.export(exports, "EXPRESSION_CONFIG", ()=>EXPRESSION_CONFIG);
-// MediaPipe の categories 配列を { 名前: 値 } に変換する
-parcelHelpers.export(exports, "toScoreMap", ()=>toScoreMap);
-// 肯定・否定スコアと、判定を止める条件（瞬き）を計算する
-parcelHelpers.export(exports, "computeRelativeScores", ()=>computeRelativeScores);
-parcelHelpers.export(exports, "Calibrator", ()=>Calibrator);
-parcelHelpers.export(exports, "ExpressionDetector", ()=>ExpressionDetector);
-const EXPRESSION_CONFIG = {
-    // キャリブレーション
-    COUNTDOWN_MS: 3000,
-    CAPTURE_MS: 2000,
-    MIN_FRAMES: 10,
-    POSED_PERCENTILE: 0.8,
-    POSED_SCALE: 0.8,
-    MIN_RANGE: 0.1,
-    MAX_RETRIES: 2,
-    NEUTRAL_BLINK_EXCLUDE: 0.4,
-    // スコア計算
-    NEG_WEIGHTS: {
-        browDown: 0.7,
-        eyeSquint: 0.3
-    },
-    // 判定（一瞬の表情を拾わないための条件）
-    ON_THRESHOLD: 0.35,
-    OFF_THRESHOLD: 0.2,
-    ONSET_MS: 200,
-    RELEASE_MS: 150,
-    BLINK_DELTA: 0.35
-};
-const C = EXPRESSION_CONFIG;
-const GROUPS = {
-    smile: [
-        "mouthSmileLeft",
-        "mouthSmileRight"
-    ],
-    browDown: [
-        "browDownLeft",
-        "browDownRight"
-    ],
-    eyeSquint: [
-        "eyeSquintLeft",
-        "eyeSquintRight"
-    ]
-};
-const BLINK_NAMES = [
-    "eyeBlinkLeft",
-    "eyeBlinkRight"
-];
-// ---- 小さな計算用の関数 ----
-function mean(values) {
-    if (values.length === 0) return 0;
-    return values.reduce((a, b)=>a + b, 0) / values.length;
-}
-function percentile(values, p) {
-    if (values.length === 0) return 0;
-    const sorted = [
-        ...values
-    ].sort((a, b)=>a - b);
-    const idx = Math.min(sorted.length - 1, Math.max(0, Math.round(p * (sorted.length - 1))));
-    return sorted[idx];
-}
-function median(values) {
-    return percentile(values, 0.5);
-}
-function clamp01(x) {
-    return Math.max(0, Math.min(1, x));
-}
-function toScoreMap(categories) {
-    const scores = {};
-    categories.forEach((cat)=>{
-        scores[cat.categoryName] = cat.score;
-    });
-    return scores;
-}
-// ---- 相対値の計算 ----
-// 1つの blendshape の相対値。上限が無い・幅が狭すぎる場合は null（使わない）
-function relativeValue(scores, calib, name) {
-    const n = calib.neutral[name];
-    const u = calib.upper[name];
-    if (n === undefined || u === undefined) return null;
-    const range = u - n;
-    if (range < C.MIN_RANGE) return null;
-    return clamp01(((scores[name] || 0) - n) / range);
-}
-// 左右ペアなどのグループの相対値（使える blendshape の平均）。使えるものが無ければ null
-function groupValue(scores, calib, names) {
-    const values = names.map((name)=>relativeValue(scores, calib, name)).filter((v)=>v !== null);
-    return values.length > 0 ? mean(values) : null;
-}
-// グループの中に使える blendshape が1つでもあるか
-function isGroupUsable(calib, names) {
-    return names.some((name)=>{
-        const n = calib.neutral[name];
-        const u = calib.upper[name];
-        return n !== undefined && u !== undefined && u - n >= C.MIN_RANGE;
-    });
-}
-function computeRelativeScores(scores, calib) {
-    const posScore = groupValue(scores, calib, GROUPS.smile) ?? 0;
-    let negSum = 0;
-    let weightSum = 0;
-    for (const [group, weight] of Object.entries(C.NEG_WEIGHTS)){
-        const v = groupValue(scores, calib, GROUPS[group]);
-        if (v !== null) {
-            negSum += v * weight;
-            weightSum += weight;
-        }
-    }
-    const negScore = weightSum > 0 ? negSum / weightSum : 0;
-    const blink = mean(BLINK_NAMES.map((n)=>scores[n] || 0));
-    const neutralBlink = mean(BLINK_NAMES.map((n)=>calib.neutral[n] || 0));
-    const blinking = blink - neutralBlink > C.BLINK_DELTA;
-    return {
-        posScore,
-        negScore,
-        blinking
-    };
-}
-// ---- キャリブレーション ----
-const STEPS = [
-    {
-        key: "neutral",
-        instruction: "\u753B\u9762\u4E2D\u592E\u3092\u898B\u3066\u3001\u7121\u8868\u60C5\u3067\u3044\u3066\u304F\u3060\u3055\u3044"
-    },
-    {
-        key: "positive",
-        instruction: "\u300C\u95A2\u5FC3\u30FB\u540C\u610F\u300D\u306E\u7B11\u9854\u3092\u3064\u304F\u3063\u3066\u304F\u3060\u3055\u3044",
-        names: GROUPS.smile,
-        required: GROUPS.smile,
-        retryNotice: "\u7B11\u9854\u304C\u3046\u307E\u304F\u53D6\u308C\u307E\u305B\u3093\u3067\u3057\u305F\u3002\u3082\u3046\u5C11\u3057\u306F\u3063\u304D\u308A\u7B11\u3063\u3066\u304F\u3060\u3055\u3044"
-    },
-    {
-        key: "negative",
-        instruction: "\u300C\u7591\u554F\u300D\u306E\u8868\u60C5\uFF08\u7709\u3092\u5BC4\u305B\u308B\uFF09\u3092\u3064\u304F\u3063\u3066\u304F\u3060\u3055\u3044",
-        names: [
-            ...GROUPS.browDown,
-            ...GROUPS.eyeSquint
-        ],
-        required: GROUPS.browDown,
-        retryNotice: "\u7709\u306E\u52D5\u304D\u304C\u3046\u307E\u304F\u53D6\u308C\u307E\u305B\u3093\u3067\u3057\u305F\u3002\u3082\u3046\u5C11\u3057\u306F\u3063\u304D\u308A\u7709\u3092\u5BC4\u305B\u3066\u304F\u3060\u3055\u3044"
-    }
-];
-class Calibrator {
-    constructor(){
-        this.active = false;
-    }
-    start(now) {
-        this.active = true;
-        this.stepIndex = 0;
-        this.retries = 0;
-        this.result = {
-            neutral: {},
-            upper: {},
-            head: null
-        };
-        this._enterCountdown(now, null);
-    }
-    cancel() {
-        this.active = false;
-    }
-    _enterCountdown(now, notice) {
-        this.phase = "countdown";
-        this.phaseStart = now;
-        this.frames = [];
-        this.notice = notice;
-    }
-    // frame: { scores, pitch, yaw }（顔が検出できなかったフレームは null）
-    // 戻り値: { message, done }（done はキャリブレーション完了時のみ結果が入る）
-    update(frame, now) {
-        if (!this.active) return {
-            message: "",
-            done: null
-        };
-        const step = STEPS[this.stepIndex];
-        const header = `\u{30AD}\u{30E3}\u{30EA}\u{30D6}\u{30EC}\u{30FC}\u{30B7}\u{30E7}\u{30F3} ${this.stepIndex + 1}/${STEPS.length}`;
-        const elapsed = now - this.phaseStart;
-        if (this.phase === "countdown") {
-            if (elapsed >= C.COUNTDOWN_MS) {
-                this.phase = "capture";
-                this.phaseStart = now;
-            } else {
-                const secs = Math.ceil((C.COUNTDOWN_MS - elapsed) / 1000);
-                const notice = this.notice ? `${this.notice}\n` : "";
-                return {
-                    message: `${header}\n${notice}${step.instruction}\n${secs}`,
-                    done: null
-                };
-            }
-        }
-        // 撮影中
-        if (frame) {
-            const blink = mean(BLINK_NAMES.map((n)=>frame.scores[n] || 0));
-            const skip = step.key === "neutral" && blink > C.NEUTRAL_BLINK_EXCLUDE;
-            if (!skip) this.frames.push(frame);
-        }
-        if (now - this.phaseStart < C.CAPTURE_MS) return {
-            message: `${header}\n${step.instruction}
-\u{64AE}\u{5F71}\u{4E2D}\u{2026}`,
-            done: null
-        };
-        return this._finishStep(step, now, header);
-    }
-    _finishStep(step, now, header) {
-        if (this.frames.length < C.MIN_FRAMES) {
-            this._enterCountdown(now, "\u9854\u304C\u691C\u51FA\u3067\u304D\u307E\u305B\u3093\u3067\u3057\u305F\u3002\u30AB\u30E1\u30E9\u306B\u9854\u3092\u5411\u3051\u3066\u304F\u3060\u3055\u3044");
-            return {
-                message: `${header}\n${this.notice}`,
-                done: null
-            };
-        }
-        if (step.key === "neutral") {
-            const names = Object.keys(this.frames[0].scores);
-            names.forEach((name)=>{
-                this.result.neutral[name] = median(this.frames.map((f)=>f.scores[name] || 0));
-            });
-            const headFrames = this.frames.filter((f)=>f.pitch !== null && f.yaw !== null);
-            if (headFrames.length > 0) this.result.head = {
-                pitch: median(headFrames.map((f)=>f.pitch)),
-                yaw: median(headFrames.map((f)=>f.yaw))
-            };
-        } else {
-            step.names.forEach((name)=>{
-                const n = this.result.neutral[name] || 0;
-                const posed = percentile(this.frames.map((f)=>f.scores[name] || 0), C.POSED_PERCENTILE);
-                this.result.upper[name] = n + (posed - n) * C.POSED_SCALE;
-            });
-            if (!isGroupUsable(this.result, step.required) && this.retries < C.MAX_RETRIES) {
-                this.retries++;
-                step.names.forEach((name)=>{
-                    delete this.result.upper[name];
-                });
-                this._enterCountdown(now, step.retryNotice);
-                return {
-                    message: `${header}\n${this.notice}`,
-                    done: null
-                };
-            }
-            if (!isGroupUsable(this.result, step.required)) console.warn(`Calibration: "${step.key}" \u{306E}\u{8868}\u{60C5}\u{304C}\u{5341}\u{5206}\u{306B}\u{53D6}\u{308C}\u{307E}\u{305B}\u{3093}\u{3067}\u{3057}\u{305F}\u{3002}\u{3053}\u{306E}\u{8868}\u{60C5}\u{306F}\u{53CD}\u{5FDC}\u{3057}\u{306B}\u{304F}\u{304F}\u{306A}\u{308A}\u{307E}\u{3059}\u{3002}`);
-        }
-        // 次のステップへ
-        this.stepIndex++;
-        this.retries = 0;
-        if (this.stepIndex >= STEPS.length) {
-            this.active = false;
-            return {
-                message: "",
-                done: this.result
-            };
-        }
-        this._enterCountdown(now, null);
-        return {
-            message: "",
-            done: null
-        };
-    }
-}
-// ---- 判定（一瞬の表情を拾わない） ----
-// スコアが一定時間閾値を超え続けたら ON、一定時間下回り続けたら OFF にする
-class TimedGate {
-    constructor(){
-        this.reset();
-    }
-    reset() {
-        this.active = false;
-        this.since = null;
-    }
-    // frozen が true の間（瞬き中）は状態を変えない
-    update(score, now, frozen) {
-        if (frozen) return this.active;
-        if (!this.active) {
-            if (score >= C.ON_THRESHOLD) {
-                if (this.since === null) this.since = now;
-                if (now - this.since >= C.ONSET_MS) {
-                    this.active = true;
-                    this.since = null;
-                }
-            } else this.since = null;
-        } else if (score <= C.OFF_THRESHOLD) {
-            if (this.since === null) this.since = now;
-            if (now - this.since >= C.RELEASE_MS) {
-                this.active = false;
-                this.since = null;
-            }
-        } else this.since = null;
-        return this.active;
-    }
-}
-class ExpressionDetector {
-    constructor(){
-        this.posGate = new TimedGate();
-        this.negGate = new TimedGate();
-    }
-    reset() {
-        this.posGate.reset();
-        this.negGate.reset();
-    }
-    // 戻り値の state は "positive" / "negative" / "none"、intensity は 0〜1
-    update(scores, calib, now) {
-        const { posScore, negScore, blinking } = computeRelativeScores(scores, calib);
-        const posActive = this.posGate.update(posScore, now, false);
-        const negActive = this.negGate.update(negScore, now, blinking);
-        let state = "none";
-        if (posActive && negActive) state = posScore >= negScore ? "positive" : "negative";
-        else if (posActive) state = "positive";
-        else if (negActive) state = "negative";
-        const intensity = state === "positive" ? posScore : state === "negative" ? negScore : 0;
-        return {
-            state,
-            intensity,
-            posScore,
-            negScore,
-            posActive,
-            negActive,
-            blinking
-        };
-    }
-}
 
 },{"@parcel/transformer-js/src/esmodule-helpers.js":"jnFvT"}]},["iUuJv","fILKw"], "fILKw", "parcelRequire2d8a", {})
 
