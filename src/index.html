@@ -45,14 +45,14 @@
       pointer-events: none; /* マウスクリック等を貫通させる */
     }
 
-    /* キャリブレーションの指示を画面中央に表示する */
+    /* キャリブレーションの指示を画面中央に表示するオーバーレイ */
     #calib-overlay {
-      display: none;
       position: absolute;
       top: 50%;
       left: 50%;
       transform: translate(-50%, -50%);
       z-index: 20;
+      display: none;
       padding: 24px 32px;
       border-radius: 12px;
       background: rgba(0, 0, 0, 0.75);

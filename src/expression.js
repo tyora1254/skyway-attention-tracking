@@ -14,7 +14,13 @@ export const EXPRESSION_CONFIG = {
   MIN_FRAMES: 10,              // 撮影に必要な最低フレーム数（顔が検出できなかった時の再撮影判定）
   POSED_PERCENTILE: 0.8,       // 撮影中の値の何パーセンタイルを「作った表情」の値とするか
   POSED_SCALE: 0.8,            // 作った表情の何割を上限とするか（表情を保つ疲れを考慮）
-  MIN_RANGE: 0.1,              // 上限 - 基準 がこれ未満の blendshape は使わない
+  MIN_RANGE: 0.1,              // 上限 - 基準 がこれ未満の blendshape は使わない（下の個別指定が無いもの）
+  MIN_RANGE_BY_NAME: {         // blendshape ごとの個別の合格ライン（眉・目は笑顔より値が出にくいので低め）
+    browDownLeft: 0.05,
+    browDownRight: 0.05,
+    eyeSquintLeft: 0.05,
+    eyeSquintRight: 0.05,
+  },
   MAX_RETRIES: 2,              // 表情がうまく取れなかった時の再撮影回数
   NEUTRAL_BLINK_EXCLUDE: 0.4,  // 無表情撮影時、eyeBlink がこれを超えるフレームは除外
 
@@ -27,6 +33,7 @@ export const EXPRESSION_CONFIG = {
   ONSET_MS: 200,
   RELEASE_MS: 150,
   BLINK_DELTA: 0.35,           // eyeBlink が基準値よりこれだけ高い間は否定の判定を止める
+  BLINK_MAX_MS: 500,           // 目が閉じ気味の状態がこれより長く続いたら瞬きではない（目を細めている）とみなす
 };
 
 // EXPRESSION_CONFIG の短い別名（このファイル内で使う）
@@ -87,19 +94,27 @@ export function toScoreMap(categories) {
 
 // ---- 相対値の計算 ----
 
+// blendshape ごとの合格ライン（上限 - 基準 がこれ以上あれば判定に使う）を返す。
+//   name:   blendshape 名
+//   戻り値: MIN_RANGE_BY_NAME に個別指定があればその値、無ければ MIN_RANGE
+// 眉・目（browDown, eyeSquint）は笑顔より値が出にくいので、個別に低い値（0.05）にしている。
+function minRangeFor(name) {
+  return C.MIN_RANGE_BY_NAME[name] ?? C.MIN_RANGE;
+}
+
 // 1つの blendshape の相対値を求める。
 //   scores: 現在のフレームの { 名前: 値 }
 //   calib:  キャリブレーション結果（neutral = 基準値、upper = 上限値）
 //   name:   blendshape 名
 //   戻り値: (現在値 - 基準値) / (上限値 - 基準値) を 0〜1 に収めた値。
 //           無表情なら 0、キャリブレーションで作った表情（の8割）なら 1 になる。
-//           上限値が無い、または上限と基準の差が MIN_RANGE 未満の場合は null（この blendshape は使わない）。
+//           上限値が無い、または上限と基準の差が合格ライン（minRangeFor）未満の場合は null（この blendshape は使わない）。
 function relativeValue(scores, calib, name) {
   const n = calib.neutral[name];
   const u = calib.upper[name];
   if (n === undefined || u === undefined) return null;
   const range = u - n;
-  if (range < C.MIN_RANGE) return null;
+  if (range < minRangeFor(name)) return null;
   return clamp01(((scores[name] || 0) - n) / range);
 }
 
@@ -115,23 +130,24 @@ function groupValue(scores, calib, names) {
 // グループの中に、判定に使える blendshape が1つでもあるかを調べる。
 //   calib:  キャリブレーション結果（撮影途中の結果でもよい）
 //   names:  blendshape 名の配列
-//   戻り値: 上限と基準の差が MIN_RANGE 以上のものが1つでもあれば true。
+//   戻り値: 上限と基準の差が合格ライン（minRangeFor）以上のものが1つでもあれば true。
 // キャリブレーションで表情がうまく取れたかの判定（撮り直すかどうか）に使う。
 function isGroupUsable(calib, names) {
   return names.some((name) => {
     const n = calib.neutral[name];
     const u = calib.upper[name];
-    return n !== undefined && u !== undefined && u - n >= C.MIN_RANGE;
+    return n !== undefined && u !== undefined && u - n >= minRangeFor(name);
   });
 }
 
-// 現在のフレームから、肯定・否定スコアと、判定を止める条件（瞬き）を計算する。
+// 現在のフレームから、肯定・否定スコアと、目が閉じ気味かどうかを計算する。
 //   scores: 現在のフレームの { 名前: 値 }
 //   calib:  キャリブレーション結果
 //   戻り値: {
 //     posScore: 肯定スコア 0〜1（笑顔の相対値）
-//     negScore: 否定スコア 0〜1（眉を寄せる・目を細めるの相対値を NEG_WEIGHTS で重み付けした平均）
-//     blinking: 瞬き中なら true（eyeBlink が基準値より BLINK_DELTA 以上高い）
+//     negScore: 否定スコア 0〜1（眉を下げる・目を細めるの相対値を NEG_WEIGHTS で重み付けした平均）
+//     blinking: 目が閉じ気味なら true（eyeBlink が基準値より BLINK_DELTA 以上高い）。
+//               これが瞬きか目を細めているかは、ExpressionDetector が続いた時間で区別する
 //   }
 export function computeRelativeScores(scores, calib) {
   const posScore = groupValue(scores, calib, GROUPS.smile) ?? 0;
@@ -148,7 +164,7 @@ export function computeRelativeScores(scores, calib) {
   }
   const negScore = weightSum > 0 ? negSum / weightSum : 0;
 
-  // 瞬きの判定（無表情時の eyeBlink との差で見るので、目が細い人でも誤判定しにくい）
+  // 目が閉じ気味かの判定（無表情時の eyeBlink との差で見るので、目が細い人でも誤判定しにくい）
   const blink = mean(BLINK_NAMES.map((n) => scores[n] || 0));
   const neutralBlink = mean(BLINK_NAMES.map((n) => calib.neutral[n] || 0));
   const blinking = blink - neutralBlink > C.BLINK_DELTA;
@@ -178,10 +194,10 @@ const STEPS = [
   },
   {
     key: "negative",
-    instruction: "「疑問」の表情（眉を寄せる）をつくってください",
+    instruction: "「疑問」の表情：眉を下げてしかめっ面をつくってください",
     names: [...GROUPS.browDown, ...GROUPS.eyeSquint],
     required: GROUPS.browDown,
-    retryNotice: "眉の動きがうまく取れませんでした。もう少しはっきり眉を寄せてください",
+    retryNotice: "眉の動きがうまく取れませんでした。もう少しはっきり眉を下げてください",
   },
 ];
 
@@ -379,13 +395,15 @@ class TimedGate {
 export class ExpressionDetector {
   constructor() {
     this.posGate = new TimedGate(); // 肯定（笑顔）の判定
-    this.negGate = new TimedGate(); // 否定（眉を寄せる）の判定
+    this.negGate = new TimedGate(); // 否定（眉を下げる）の判定
+    this.eyesClosedSince = null;    // 目が閉じ気味になった時刻（閉じ気味でなければ null）
   }
 
   // 判定状態を初期化する（キャリブレーションをやり直した時に呼ぶ）。
   reset() {
     this.posGate.reset();
     this.negGate.reset();
+    this.eyesClosedSince = null;
   }
 
   // 1フレーム分の表情を判定する。カメラの新しいフレームごとに呼ぶ。
@@ -397,10 +415,19 @@ export class ExpressionDetector {
   //     intensity: 0〜1（採用した表情のスコア。カーソルの色の濃さに使う）
   //     posScore, negScore:   肯定・否定スコア（ゲージ表示用）
   //     posActive, negActive: それぞれの表情が出ていると判定されているか
-  //     blinking:  瞬き中か
+  //     blinking:  瞬き中か（目が閉じ気味になってから BLINK_MAX_MS 未満の間だけ true）
   //   }
   update(scores, calib, now) {
-    const { posScore, negScore, blinking } = computeRelativeScores(scores, calib);
+    const { posScore, negScore, blinking: eyesClosed } = computeRelativeScores(scores, calib);
+
+    // 目が閉じ気味になってからの時間を測り、短い間だけ「瞬き」とみなす。
+    // 長く続く場合は目を細めている（しかめっ面）と考えて、否定の判定を止めない
+    if (eyesClosed) {
+      if (this.eyesClosedSince === null) this.eyesClosedSince = now;
+    } else {
+      this.eyesClosedSince = null;
+    }
+    const blinking = eyesClosed && now - this.eyesClosedSince < C.BLINK_MAX_MS;
 
     // 肯定は常に判定、否定は瞬き中だけ判定を止める
     const posActive = this.posGate.update(posScore, now, false);

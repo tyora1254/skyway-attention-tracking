@@ -311,6 +311,13 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
       metadata: role
     });
 
+    // タブを閉じる・リロードするときに自分から退室する（応急処置）
+    // 他の参加者の画面で退室がすぐ伝わり、カーソルが消えるようにする
+    // ※ ブラウザが終了を待たない場合は届かないことがある
+    window.addEventListener("pagehide", () => {
+      me.leave().catch(() => {});
+    });
+
     //入室成功後にUIコンテナを非表示にする
     uiContainer.style.display = "none";
 
@@ -402,6 +409,12 @@ const secret = "BV6iX7LtVwMlGdM3+AUts8R7F7kfrx3vdHwPefJEVn4=";
       buttonArea.replaceChildren();
       remoteMediaArea.replaceChildren();
     };
+
+    // 退室したメンバーのカーソルを消して描き直す
+    room.onMemberLeft.add((e) => {
+      delete remoteCursors[e.member.id];
+      drawAllCursors();
+    });
 
     room.onStreamUnpublished.add((e) => {
       document.getElementById(`subscribe-button-${e.publication.id}`)?.remove();
